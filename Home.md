@@ -1,5 +1,5 @@
 Welcome to the Capstone wiki!
-# GuardFS
+# HoldFS
 
 ## 프로젝트 개요
 FUSE 기반 악성코드 대응 파일 보호 시스템
