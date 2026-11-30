@@ -1,144 +1,97 @@
-# Core Modules
+# 03 · 탐지와 파일 보호 정책
 
-## Detection Modules
+HoldFS는 **파일 행동을 선별하는 Stage 1**, **프로세스 위험도를 평가하는 Stage 2**, **실제 파일 요청을 처리하는 보호 정책**으로 동작합니다. 이 페이지에서는 `MEDIUM`에서 보류된 쓰기와 삭제가 재평가 결과에 따라 어떻게 처리되는지 설명합니다.
 
-### Honeypot Detection
+## 1. Stage 1 · 의심 행동 선별
 
-허니팟 파일에 대한 접근 여부를 감시하여 비정상적인 행위를 탐지한다.
+Stage 1은 FUSE 마운트에서 관찰한 파일 요청을 바탕으로 의심 행동을 선별합니다. 탐지 신호는 Stage 2 평가에 쓰이며, 허니팟 접근처럼 파일 연산에 직접 보호 규칙이 적용되는 경우도 있습니다.
 
-#### Purpose
+| 탐지 신호 | 관찰 내용 |
+| --- | --- |
+| **쓰기 엔트로피** | 쓰기 데이터의 무작위성을 검사합니다. 여러 번에 나뉜 쓰기는 표본 블록에 누적해 평가할 수 있습니다. |
+| **고엔트로피 쓰기 집중** | 짧은 시간에 여러 파일에서 고엔트로피 쓰기가 반복되는지 확인합니다. |
+| **확장자 변경** | 이름 변경 전후의 확장자와 변경 빈도를 확인합니다. |
+| **파일 연산 통계** | PID별로 쓰기·이름 변경·삭제 등 파일 행동을 집계합니다. |
+| **허니팟 접근** | 미끼 파일에 대한 접근이나 변경 시도를 탐지하고, 해당 연산에 보호 규칙을 적용합니다. |
 
-- 랜섬웨어 및 악성 프로그램 조기 탐지
-- 정상 사용자가 접근하지 않는 파일 활용
+고엔트로피는 의심 신호 중 하나입니다. 압축 파일처럼 정상 데이터에서도 높은 값이 나올 수 있습니다. 원본과 쓰기 데이터 사이의 **엔트로피 변화량**은 현재 설정에서 관측용으로 사용합니다.
 
-#### Detection Target
+[Stage 1 소스](https://github.com/osulg/Capstone/tree/main/guardfs/stage1) · [탐지 설정](https://github.com/osulg/Capstone/blob/main/guardfs/common/config.py)
 
-- Honeypot file access
-- Unauthorized modification
-- Unauthorized deletion
+## 2. Stage 2 · 프로세스 위험도 평가
 
----
+| 평가 항목 | 현재 구현 |
+| --- | --- |
+| **동적 모델** | FUSE 파일 이벤트에서 집계한 PID 단위 피처 22개를 사용합니다. 쓰기 크기·엔트로피, 이름 변경 비율, 읽기 후 덮어쓰기 비율 등이 포함됩니다. 현재 배포 모델은 Random Forest v6입니다. |
+| **정적 모델** | 실행 파일에서 추출한 바이트 3-gram 피처를 사용하는 Random Forest입니다. |
+| **결합 점수** | 동적 점수와 정적 점수를 각각 `0.5` 가중치로 결합합니다. |
+| **프로세스 계보 집계** | 조건을 충족하는 여러 자식 프로세스의 파일 행동을 부모 계보 단위로 모아 Stage 2 입력에 반영합니다. |
+| **재평가** | 기본 1초 간격으로 추가 행동을 평가합니다. `SUSPICIOUS` 관찰과 `MEDIUM` 재평가에 각각 기본 10초의 시간 설정이 적용됩니다. |
 
-### Extension Detection
+### 점수 기준과 정책 기준
 
-비정상적인 파일 확장자 변경을 탐지하여 랜섬웨어 행위를 식별한다.
+| 판정 경로 | 기준 | 적용 |
+| --- | --- | --- |
+| 결합 점수 | `0.30` | `MEDIUM` 판정 기준 |
+| 결합 점수 | `0.82` | `HIGH` 판정 기준 |
+| 동적 점수 단독 | `0.60` | 별도의 `HIGH` 판정 기준 |
+| 보호 정책 | 파일 형식 검증 실패, 보류 버퍼 상한 초과 등 | 파일 연산 처리 중 `HIGH` 격상 가능 |
 
-#### Purpose
+동적 점수 단독 기준은 **실행 파일의 정적 점수가 낮아도 파일 행동에서 강한 위험 신호가 나타나는 경우**에 적용됩니다. 파일 유형은 `MEDIUM` 정책에서 검사 기준과 버퍼 상한을 정하는 데 사용됩니다.
 
-- 대량 확장자 변경 탐지
-- 랜섬웨어 암호화 행위 식별
+[Stage 2 평가 워커](https://github.com/osulg/Capstone/blob/main/guardfs/stage2/stage2_worker.py) · [모델 경로와 피처 스키마](https://github.com/osulg/Capstone/blob/main/guardfs/common/paths.py)
 
-#### Detection Target
+## 3. 위험 상태별 파일 처리
 
-- Massive extension changes
-- Suspicious file renaming
+| 상태 | 상태의 의미 | 파일 요청 처리 |
+| --- | --- | --- |
+| `LOW` | 일반 처리 | 허용된 변경을 실제 저장소에 반영합니다. |
+| `SUSPICIOUS` | 추가 평가 대상 | Stage 2가 초기 점수와 이후 행동을 평가합니다. |
+| `MEDIUM` | 보호 정책 적용 및 재평가 중 | 쓰기를 검증·지연·버퍼링하고, 삭제 대상을 임시 보관할 수 있습니다. |
+| `HIGH` | 고위험 행동 차단 | 보류된 쓰기를 폐기하고 후속 변조를 차단합니다. 임시 보관된 삭제 원본은 복원을 시도하며, 정책에 따라 프로세스를 `SIGSTOP`으로 일시 정지합니다. |
 
----
+### `MEDIUM`에서 어떤 쓰기가 보류되나요?
 
-### High Entropy Detection
+쓰기 처리에는 **파일 크기, 실행 대상의 신뢰도, 파일 유형, 보류 중인 크기 변경**이 영향을 줍니다. 버퍼링 대상인 쓰기는 형식과 데이터를 검사한 뒤 임시로 보관합니다. 조건을 충족하는 신뢰 프로세스의 대용량 쓰기는 실제 저장소에 반영한 뒤 지연을 적용할 수 있습니다.
 
-파일의 엔트로피 변화를 분석하여 암호화 여부를 판단한다.
+| 파일 유형 | 보호 정책에서 고려하는 항목 |
+| --- | --- |
+| 중요 문서·데이터베이스 | 형식과 내부 구조 검증, 엔트로피 기준, 버퍼 상한 |
+| 압축·미디어 파일 | 정상 데이터의 높은 엔트로피 특성을 고려해 이 단계의 엔트로피 검사를 생략하고, 별도 지연과 버퍼 상한 적용 |
+| 일반 텍스트 | 평문 데이터 특성에 맞춘 엔트로피 기준과 버퍼 상한 |
+| 기타 파일 | 기본 분류에 해당하는 검사·지연·버퍼 상한 적용 |
 
-#### Purpose
+[MEDIUM 쓰기·삭제 정책](https://github.com/osulg/Capstone/blob/main/guardfs/stage2/policy/medium.py)
 
-- 암호화된 파일 탐지
-- 랜섬웨어 행위 식별
+## 4. 재평가 후 파일에 남는 결과
 
-#### Detection Target
+### 예시 A · 쓰기가 버퍼에 보류된 경우
 
-- Sudden entropy increase
-- Encrypted file patterns
+1. `MEDIUM` 상태에서 쓰기가 버퍼링 대상으로 처리됩니다. 실제 저장소의 파일 내용은 해당 쓰기 전 상태를 유지합니다.
+2. 검증을 통과하고 `LOW`로 복귀하면 보류된 쓰기를 반영합니다.
+3. `HIGH`로 격상하면 보류된 쓰기를 폐기하고 후속 변조를 차단합니다.
 
----
+이전에 실제 저장소에 반영된 변경은 버퍼를 폐기한 뒤에도 남을 수 있습니다. 원본 보존 여부를 확인하려면 **어떤 쓰기가 보류됐는지**와 **파일에 최종적으로 어떤 내용이 남았는지**를 함께 봐야 합니다.
 
-## Analysis Modules
+### 예시 B · 삭제 대상이 임시 보관된 경우
 
-### Feature Extraction
+1. 정책이 삭제 대상을 임시 보관 영역으로 옮깁니다. 이 시점에는 원래 경로에서 파일이 보이지 않을 수 있습니다.
+2. `LOW`로 복귀해 보류된 삭제를 확정하면 임시 보관본을 제거합니다.
+3. `HIGH`로 격상하면 원래 경로로 복원을 시도합니다. 그 위치에 이미 다른 파일이 있으면 기존 파일을 덮어쓰지 않고 삭제 원본을 임시 보관 영역에 유지합니다.
 
-탐지 과정에서 수집된 정보를 특징(feature)으로 변환하여 머신러닝 모델의 입력으로 사용한다.
+[MEDIUM 보류 작업 반영·복원](https://github.com/osulg/Capstone/blob/main/guardfs/stage2/policy/medium.py) · [HIGH 차단 정책](https://github.com/osulg/Capstone/blob/main/guardfs/stage2/policy/high.py)
 
-#### Extracted Features
+## 5. 대시보드에서 판정 근거 확인하기
 
-- File extension
-- Entropy value
-- File size
-- Access frequency
-- Honeypot access
+| 이벤트 | 확인할 내용 |
+| --- | --- |
+| **격상** | 해당 PID가 언제 `MEDIUM` 또는 `HIGH`로 전환됐는지, 근거가 탐지 규칙·모델 점수·파일 검증 중 무엇인지 확인합니다. |
+| **`BUFFERED`** | 쓰기가 보류된 시점입니다. 같은 PID의 후속 이벤트와 파일 상세에서 반영 여부를 확인합니다. |
+| **`STAGED`** | 파일이 임시 보관된 시점입니다. 원래 경로에서 파일이 사라졌다면 복원 여부를 함께 확인합니다. |
+| **`BLOCKED`** | 해당 요청에 차단 정책이 적용된 시점입니다. 이전 요청의 결과는 파일 상태와 로그에서 확인합니다. |
+| **`BUFFER_DROPPED`** | 보류된 쓰기가 폐기된 시점입니다. |
+| **`SIGSTOP`** | 프로세스 실행이 일시 정지된 시점입니다. |
 
----
+대시보드의 **감염 의심** 표시는 파일 앞부분의 엔트로피에 근거합니다. **프로세스의 `HIGH` 판정**은 엔진의 모델 평가나 정책 조건에서 발생합니다. 실행 결과를 해석할 때는 두 지표와 최종 파일 상태를 함께 확인합니다.
 
-### ML Risk Analysis
-
-동적 모델과 정적 모델을 이용하여 의심 프로세스의 위험도를 분석한다.
-
-#### Models
-
-- Dynamic Model (System Call Sequence)
-- Static Model (ELF + Opcode Features)
-
----
-
-### File Importance
-
-접근 대상 파일의 중요도를 계산하여 최종 위험도 산정에 반영한다.
-
-#### Factors
-
-- File extension
-- Directory
-- User-defined priority
-
----
-
-### Risk Score Calculation
-
-동적 모델, 정적 모델 및 파일 중요도를 종합하여 최종 위험도를 계산한다.
-
-#### Risk Levels
-
-| Level | Action |
-|---------|---------|
-| LOW | Allow |
-| MEDIUM | Delay |
-| HIGH | Block |
-
----
-
-## Analysis Module
-
-### EDR Integration
-
-MEDIUM 및 HIGH 이벤트를 EDR 서버로 전송하여 대시보드에 표시한다.
-
-### LLM Behavior Analysis
-
-수집된 이벤트 로그를 분석하여 공격 경위, MITRE ATT&CK 기법 및 대응 방안을 자연어 형태로 제공한다.
-
----
-
-## Module Flow
-
-```mermaid
-flowchart TD
-
-A[File Event]
---> B[Lightweight Detection]
-
-B --> C[Feature Extraction]
-
-C --> D[Dynamic Model]
-C --> E[Static Model]
-
-D --> F[Risk Score Calculation]
-E --> F
-
-F --> G[File Importance]
-
-G --> H[Defense Policy]
-
-H --> I[EDR Integration]
-
-I --> J[LLM Behavior Analysis]
-
-J --> K[User Dashboard]
-```
+[대시보드 이벤트와 파일 조회](https://github.com/osulg/Capstone/blob/main/dashboard/README.md)
